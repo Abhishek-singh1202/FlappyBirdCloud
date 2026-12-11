@@ -1,23 +1,66 @@
+import { initializeApp } from "https://www.gstatic.com/firebasejs/13.5.0/firebase-app.js";
+import {
+  getAuth,
+  signInAnonymously,
+  onAuthStateChanged,
+} from "https://www.gstatic.com/firebasejs/13.5.0/firebase-auth.js";
+import {
+  getFirestore,
+  collection,
+  doc,
+  query,
+  orderBy,
+  limit,
+  onSnapshot,
+  runTransaction,
+  serverTimestamp,
+} from "https://www.gstatic.com/firebasejs/13.5.0/firebase-firestore.js";
+
 (() => {
   "use strict";
 
   /**
    * ---------------------------------------------------------------------------
-   * 1. Storage & Leaderboard Adapter (Local-only now; cloud-ready interface)
+   * 1. Firebase Initialization (Spark-Plan Compatible)
    * ---------------------------------------------------------------------------
-   * Replace or wrap these methods with Firebase/Firestore calls later without
-   * changing the game engine or UI flow.
+   */
+  const firebaseConfig = {
+    apiKey: "AIzaSyAA7EM92N0Um8EASMAkpBcxIUCK2VgNRck",
+    authDomain: "luciferflappy.firebaseapp.com",
+    projectId: "luciferflappy",
+    storageBucket: "luciferflappy.firebasestorage.app",
+    messagingSenderId: "939173127362",
+    appId: "1:939173127362:web:70c462513a20ca4203475b",
+    measurementId: "G-QET1H7F8EM",
+  };
+
+  let firebaseApp = null;
+  let auth = null;
+  let db = null;
+
+  try {
+    firebaseApp = initializeApp(firebaseConfig);
+    auth = getAuth(firebaseApp);
+    db = getFirestore(firebaseApp);
+  } catch (err) {
+    console.warn("Firebase initialization failed; running in offline mode.", err);
+  }
+
+  /**
+   * ---------------------------------------------------------------------------
+   * 2. Local Preferences & Offline Fallback Service
+   *    (Old local scores are never auto-migrated to Firestore.)
+   * ---------------------------------------------------------------------------
    */
   const STORAGE_KEYS = {
     NICKNAME: "pixelflap_nickname_v1",
     PERSONAL_BEST: "pixelflap_personal_best_v1",
-    LEADERBOARD: "pixelflap_local_leaderboard_v1",
     MUTED: "pixelflap_muted_v1",
   };
 
   const MAX_LEADERBOARD_ENTRIES = 10;
 
-  const LocalScoreService = {
+  const LocalPrefsService = {
     getNickname() {
       try {
         const raw = localStorage.getItem(STORAGE_KEYS.NICKNAME);
@@ -37,7 +80,7 @@
       return cleaned;
     },
 
-    getPersonalBest() {
+    getOfflineBest() {
       try {
         const raw = Number(localStorage.getItem(STORAGE_KEYS.PERSONAL_BEST));
         return Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : 0;
@@ -46,7 +89,7 @@
       }
     },
 
-    setPersonalBest(score) {
+    setOfflineBest(score) {
       const safeScore = Math.max(0, Math.floor(score));
       try {
         localStorage.setItem(STORAGE_KEYS.PERSONAL_BEST, String(safeScore));
@@ -72,68 +115,257 @@
       }
       return Boolean(muted);
     },
-
-    getLeaderboard() {
-      try {
-        const raw = localStorage.getItem(STORAGE_KEYS.LEADERBOARD);
-        if (!raw) return [];
-        const parsed = JSON.parse(raw);
-        if (!Array.isArray(parsed)) return [];
-        return parsed
-          .filter((entry) => entry && typeof entry.nickname === "string" && Number.isFinite(entry.score))
-          .slice(0, MAX_LEADERBOARD_ENTRIES);
-      } catch {
-        return [];
-      }
-    },
-
-    recordRun({ nickname, score, medalId, tier }) {
-      const previousBest = this.getPersonalBest();
-      const isNewBest = score > previousBest;
-      const personalBest = isNewBest ? this.setPersonalBest(score) : previousBest;
-
-      const entry = {
-        id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-        nickname: sanitizeNickname(nickname) || "PILOT",
-        score: Math.floor(score),
-        medalId: medalId || "none",
-        tier: tier || 1,
-        createdAt: new Date().toISOString(),
-      };
-
-      let board = this.getLeaderboard();
-      if (entry.score > 0) {
-        board.push(entry);
-        board.sort((a, b) => b.score - a.score || a.createdAt.localeCompare(b.createdAt));
-        board = board.slice(0, MAX_LEADERBOARD_ENTRIES);
-        try {
-          localStorage.setItem(STORAGE_KEYS.LEADERBOARD, JSON.stringify(board));
-        } catch {
-          // Ignore storage errors
-        }
-      }
-
-      return {
-        personalBest,
-        isNewBest,
-        leaderboard: board,
-        recordedEntryId: entry.score > 0 ? entry.id : null,
-      };
-    },
-
-    clearLeaderboard() {
-      try {
-        localStorage.removeItem(STORAGE_KEYS.LEADERBOARD);
-        localStorage.removeItem(STORAGE_KEYS.PERSONAL_BEST);
-      } catch {
-        // Ignore storage errors
-      }
-    },
   };
 
   /**
    * ---------------------------------------------------------------------------
-   * 2. Retro 8-Bit Web Audio Synthesizer
+   * 3. Cloud Firestore & Anonymous Auth Service
+   * ---------------------------------------------------------------------------
+   */
+  const cloud = {
+    uid: null,
+    connected: false,
+    personalBest: 0,
+    hasLoadedPersonalDoc: false,
+    entries: [],
+    unsubTop: null,
+    unsubSelf: null,
+    authInFlight: false,
+  };
+
+  function setConnectionStatus(isCloud, statusNote) {
+    cloud.connected = Boolean(isCloud) && navigator.onLine;
+    els.connectionBadge.textContent = cloud.connected ? "CLOUD" : "OFFLINE";
+    els.connectionBadge.classList.toggle("cloud", cloud.connected);
+    els.connectionBadge.classList.toggle("offline", !cloud.connected);
+
+    if (statusNote) {
+      els.panelNote.textContent = statusNote;
+    } else if (cloud.connected) {
+      els.panelNote.textContent = "Shared global top 10 synced in real time via Cloud Firestore.";
+    } else {
+      els.panelNote.textContent = "Offline mode — local gameplay active. Scores sync when connected.";
+    }
+
+    els.retryCloudBtn.classList.toggle("hidden", cloud.connected);
+    els.cloudUidHint.textContent = cloud.uid
+      ? `PILOT UID: ${cloud.uid.slice(0, 8)}...`
+      : "PILOT UID: OFFLINE";
+  }
+
+  function detachFirestoreListeners() {
+    if (cloud.unsubTop) {
+      cloud.unsubTop();
+      cloud.unsubTop = null;
+    }
+    if (cloud.unsubSelf) {
+      cloud.unsubSelf();
+      cloud.unsubSelf = null;
+    }
+  }
+
+  function attachFirestoreListeners(uid) {
+    if (!db || !uid) return;
+    detachFirestoreListeners();
+
+    const topQuery = query(
+      collection(db, "leaderboard"),
+      orderBy("bestScore", "desc"),
+      limit(MAX_LEADERBOARD_ENTRIES)
+    );
+
+    cloud.unsubTop = onSnapshot(
+      topQuery,
+      (snapshot) => {
+        const list = [];
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data() || {};
+          const scoreVal = Number(data.bestScore);
+          if (typeof data.playerName === "string" && Number.isFinite(scoreVal)) {
+            list.push({
+              uid: docSnap.id,
+              playerName: data.playerName,
+              bestScore: Math.floor(scoreVal),
+              updatedAt: data.updatedAt || null,
+            });
+          }
+        });
+
+        cloud.entries = list;
+        if (!snapshot.metadata.fromCache && navigator.onLine) {
+          setConnectionStatus(true);
+        } else if (!navigator.onLine) {
+          setConnectionStatus(false);
+        } else {
+          setConnectionStatus(false, "Syncing with Cloud Firestore...");
+        }
+        renderLeaderboard();
+      },
+      (error) => {
+        console.warn("Firestore leaderboard listener error:", error);
+        setConnectionStatus(false, "Cloud unreachable — offline gameplay active.");
+        renderLeaderboard();
+      }
+    );
+
+    const selfRef = doc(db, "leaderboard", uid);
+    cloud.unsubSelf = onSnapshot(
+      selfRef,
+      (docSnap) => {
+        cloud.hasLoadedPersonalDoc = true;
+        if (docSnap.exists()) {
+          const scoreVal = Number(docSnap.data()?.bestScore);
+          cloud.personalBest = Number.isFinite(scoreVal) && scoreVal >= 0 ? Math.floor(scoreVal) : 0;
+        } else {
+          cloud.personalBest = 0;
+        }
+        state.personalBest = cloud.personalBest;
+        syncProfileUI();
+      },
+      (error) => {
+        console.warn("Firestore player doc listener error:", error);
+        setConnectionStatus(false);
+      }
+    );
+  }
+
+  async function ensureAnonymousAuth() {
+    if (!auth || !db) {
+      setConnectionStatus(false, "Firebase unavailable — offline gameplay active.");
+      return;
+    }
+    if (!navigator.onLine) {
+      setConnectionStatus(false, "Browser offline — local gameplay active.");
+      return;
+    }
+    if (cloud.uid) {
+      attachFirestoreListeners(cloud.uid);
+      return;
+    }
+    if (cloud.authInFlight) return;
+
+    cloud.authInFlight = true;
+    try {
+      await signInAnonymously(auth);
+    } catch (err) {
+      console.warn("Anonymous auth failed; retaining local gameplay.", err);
+      setConnectionStatus(false, "Cloud auth unavailable — offline gameplay active.");
+    } finally {
+      cloud.authInFlight = false;
+    }
+  }
+
+  function initFirebaseSync() {
+    if (!auth || !db) {
+      setConnectionStatus(false, "Firebase unavailable — offline gameplay active.");
+      return;
+    }
+
+    onAuthStateChanged(auth, (user) => {
+      if (user) {
+        cloud.uid = user.uid;
+        els.cloudUidHint.textContent = `PILOT UID: ${user.uid.slice(0, 8)}...`;
+        attachFirestoreListeners(user.uid);
+      } else {
+        cloud.uid = null;
+        cloud.hasLoadedPersonalDoc = false;
+        detachFirestoreListeners();
+        ensureAnonymousAuth();
+      }
+    });
+
+    window.addEventListener("online", () => {
+      ensureAnonymousAuth();
+    });
+
+    window.addEventListener("offline", () => {
+      setConnectionStatus(false, "Offline mode — local gameplay active.");
+      renderLeaderboard();
+    });
+  }
+
+  async function recordRunScore({ playerName, score }) {
+    const cleanScore = Math.max(0, Math.floor(score));
+    const cleanName = sanitizeNickname(playerName) || "PILOT";
+
+    // Always track offline fallback locally
+    const previousOfflineBest = LocalPrefsService.getOfflineBest();
+    const isOfflineBest = cleanScore > previousOfflineBest;
+    if (isOfflineBest) {
+      LocalPrefsService.setOfflineBest(cleanScore);
+    }
+
+    // Do not write zero-score runs or write while offline
+    if (cleanScore <= 0) {
+      return {
+        personalBest: cloud.connected && cloud.hasLoadedPersonalDoc ? cloud.personalBest : Math.max(previousOfflineBest, state.personalBest),
+        isNewBest: false,
+      };
+    }
+
+    if (!db || !cloud.uid || !navigator.onLine) {
+      setConnectionStatus(false);
+      const nextFallbackBest = Math.max(state.personalBest, cleanScore);
+      return {
+        personalBest: nextFallbackBest,
+        isNewBest: cleanScore > state.personalBest,
+      };
+    }
+
+    const knownBest = cloud.hasLoadedPersonalDoc ? cloud.personalBest : state.personalBest;
+    if (cleanScore <= knownBest) {
+      return {
+        personalBest: knownBest,
+        isNewBest: false,
+      };
+    }
+
+    try {
+      const playerRef = doc(db, "leaderboard", cloud.uid);
+      const txResult = await runTransaction(db, async (transaction) => {
+        const snap = await transaction.get(playerRef);
+        const existingBest = snap.exists() ? Number(snap.data().bestScore) || 0 : 0;
+
+        if (cleanScore <= existingBest) {
+          return { updated: false, bestScore: existingBest };
+        }
+
+        const payload = {
+          playerName: cleanName,
+          bestScore: cleanScore,
+          updatedAt: serverTimestamp(),
+        };
+
+        if (snap.exists()) {
+          transaction.update(playerRef, payload);
+        } else {
+          transaction.set(playerRef, payload);
+        }
+
+        return { updated: true, bestScore: cleanScore };
+      });
+
+      cloud.hasLoadedPersonalDoc = true;
+      cloud.personalBest = txResult.bestScore;
+      setConnectionStatus(true);
+
+      return {
+        personalBest: txResult.bestScore,
+        isNewBest: txResult.updated,
+      };
+    } catch (err) {
+      console.warn("Firestore score transaction failed; retaining local gameplay.", err);
+      setConnectionStatus(false, "Cloud write failed — offline gameplay active.");
+      return {
+        personalBest: Math.max(state.personalBest, cleanScore),
+        isNewBest: cleanScore > state.personalBest,
+      };
+    }
+  }
+
+  /**
+   * ---------------------------------------------------------------------------
+   * 4. Retro 8-Bit Web Audio Synthesizer
    * ---------------------------------------------------------------------------
    */
   class RetroSoundEngine {
@@ -217,7 +449,7 @@
 
   /**
    * ---------------------------------------------------------------------------
-   * 3. Game Constants, Medals & Difficulty Curve
+   * 5. Game Constants, Medals & Difficulty Curve
    * ---------------------------------------------------------------------------
    */
   const CANVAS_WIDTH = 420;
@@ -282,7 +514,7 @@
 
   /**
    * ---------------------------------------------------------------------------
-   * 4. DOM References
+   * 6. DOM References
    * ---------------------------------------------------------------------------
    */
   const canvas = document.getElementById("game-canvas");
@@ -330,29 +562,32 @@
     leaderboardPanel: document.getElementById("leaderboard-panel"),
     leaderboardToggleBtn: document.getElementById("leaderboard-toggle-btn"),
     leaderboardCloseBtn: document.getElementById("leaderboard-close-btn"),
+    connectionBadge: document.getElementById("connection-badge"),
+    panelNote: document.getElementById("panel-note"),
     panelNickname: document.getElementById("panel-nickname"),
     panelBest: document.getElementById("panel-best"),
     leaderboardList: document.getElementById("leaderboard-list"),
-    clearLocalBtn: document.getElementById("clear-local-btn"),
+    cloudUidHint: document.getElementById("cloud-uid-hint"),
+    retryCloudBtn: document.getElementById("retry-cloud-btn"),
   };
 
   /**
    * ---------------------------------------------------------------------------
-   * 5. Game State
+   * 7. Game State
    * ---------------------------------------------------------------------------
    */
-  const sound = new RetroSoundEngine(LocalScoreService.getMuted());
+  const sound = new RetroSoundEngine(LocalPrefsService.getMuted());
 
   const state = {
     mode: "NICKNAME", // NICKNAME | START | READY | PLAYING | DYING | GAMEOVER
-    nickname: LocalScoreService.getNickname(),
-    personalBest: LocalScoreService.getPersonalBest(),
-    latestEntryId: null,
+    nickname: LocalPrefsService.getNickname(),
+    personalBest: LocalPrefsService.getOfflineBest(),
 
     score: 0,
     maxTier: 1,
     lastMedalId: "none",
     gameOverTimestamp: 0,
+    pendingGameOver: null,
 
     bird: {
       x: BIRD_X,
@@ -378,7 +613,7 @@
 
   /**
    * ---------------------------------------------------------------------------
-   * 6. UI Synchronization
+   * 8. UI Synchronization
    * ---------------------------------------------------------------------------
    */
   function syncMuteUI() {
@@ -401,21 +636,28 @@
   }
 
   function renderLeaderboard() {
-    const entries = LocalScoreService.getLeaderboard();
     els.leaderboardList.innerHTML = "";
 
-    if (entries.length === 0) {
+    if (!cloud.connected && cloud.entries.length === 0) {
       const empty = document.createElement("li");
       empty.className = "lb-empty";
-      empty.textContent = "No local runs recorded yet. Launch a flight to claim #1!";
+      empty.textContent = "Cloud leaderboard offline. Keep flying — your gameplay and controls remain active!";
       els.leaderboardList.appendChild(empty);
       return;
     }
 
-    entries.forEach((entry, index) => {
+    if (cloud.entries.length === 0) {
+      const empty = document.createElement("li");
+      empty.className = "lb-empty";
+      empty.textContent = "No global scores recorded yet. Launch a flight to claim #1!";
+      els.leaderboardList.appendChild(empty);
+      return;
+    }
+
+    cloud.entries.forEach((entry, index) => {
       const li = document.createElement("li");
       li.className = "lb-row";
-      if (state.latestEntryId && entry.id === state.latestEntryId) {
+      if (cloud.uid && entry.uid === cloud.uid) {
         li.classList.add("is-current");
       }
 
@@ -428,16 +670,16 @@
 
       const nameSpan = document.createElement("span");
       nameSpan.className = "lb-name";
-      nameSpan.textContent = entry.nickname;
+      nameSpan.textContent = entry.playerName;
 
+      const medal = getMedalForScore(entry.bestScore);
       const medalSpan = document.createElement("span");
-      const medalId = entry.medalId || "none";
-      medalSpan.className = `lb-medal ${medalId}`;
-      medalSpan.textContent = medalId === "none" ? "—" : medalId.slice(0, 4).toUpperCase();
+      medalSpan.className = `lb-medal ${medal.id}`;
+      medalSpan.textContent = medal.id === "none" ? "—" : medal.id.slice(0, 4).toUpperCase();
 
       const scoreSpan = document.createElement("span");
       scoreSpan.className = "lb-score";
-      scoreSpan.textContent = String(entry.score);
+      scoreSpan.textContent = String(entry.bestScore);
 
       li.append(rankSpan, nameSpan, medalSpan, scoreSpan);
       els.leaderboardList.appendChild(li);
@@ -513,7 +755,7 @@
 
   /**
    * ---------------------------------------------------------------------------
-   * 7. Flight Physics, Pipes & Particles
+   * 9. Flight Physics, Pipes & Particles
    * ---------------------------------------------------------------------------
    */
   function resetFlightEntities() {
@@ -526,6 +768,7 @@
     state.distanceSinceSpawn = 0;
     state.flashAlpha = 0;
     state.shakeTime = 0;
+    state.pendingGameOver = null;
     state.bird.x = BIRD_X;
     state.bird.y = PLAYFIELD_HEIGHT * 0.44;
     state.bird.vy = 0;
@@ -609,20 +852,24 @@
     state.bird.vy = Math.max(state.bird.vy, 120);
     sound.playCrash();
 
-    const medal = getMedalForScore(state.score);
-    const result = LocalScoreService.recordRun({
-      nickname: state.nickname,
-      score: state.score,
-      medalId: medal.id,
-      tier: state.maxTier,
+    const runScore = state.score;
+    const optimisticNewBest = runScore > state.personalBest;
+    state.pendingGameOver = { isNewBest: optimisticNewBest };
+
+    recordRunScore({
+      playerName: state.nickname,
+      score: runScore,
+    }).then((result) => {
+      state.personalBest = result.personalBest;
+      state.pendingGameOver = { isNewBest: result.isNewBest };
+      syncProfileUI();
+
+      // If Game Over modal is already visible, refresh best/banner cleanly
+      if (state.mode === "GAMEOVER") {
+        els.gameoverBest.textContent = String(state.personalBest);
+        els.newBestBanner.classList.toggle("hidden", !result.isNewBest);
+      }
     });
-
-    state.personalBest = result.personalBest;
-    state.latestEntryId = result.recordedEntryId;
-    syncProfileUI();
-    renderLeaderboard();
-
-    state.pendingGameOver = { isNewBest: result.isNewBest };
   }
 
   function circleIntersectsRect(cx, cy, radius, rx, ry, rw, rh) {
@@ -799,7 +1046,7 @@
 
   /**
    * ---------------------------------------------------------------------------
-   * 8. Retro Pixel-Style Canvas Renderer
+   * 10. Retro Pixel-Style Canvas Renderer
    * ---------------------------------------------------------------------------
    */
   function drawSkyAndParallax() {
@@ -1031,7 +1278,7 @@
 
   /**
    * ---------------------------------------------------------------------------
-   * 9. Input Handling & UI Events
+   * 11. Input Handling & UI Events
    * ---------------------------------------------------------------------------
    */
   function handlePrimaryAction() {
@@ -1097,7 +1344,7 @@
   function toggleMute() {
     const nextMuted = !sound.muted;
     sound.setMuted(nextMuted);
-    LocalScoreService.setMuted(nextMuted);
+    LocalPrefsService.setMuted(nextMuted);
     syncMuteUI();
     if (!nextMuted) {
       sound.playUiClick();
@@ -1135,7 +1382,7 @@
       return;
     }
 
-    state.nickname = LocalScoreService.setNickname(cleaned);
+    state.nickname = LocalPrefsService.setNickname(cleaned);
     sound.playUiClick();
     syncProfileUI();
     showStartScreen();
@@ -1168,18 +1415,14 @@
     els.leaderboardToggleBtn.setAttribute("aria-expanded", "false");
   });
 
-  els.clearLocalBtn.addEventListener("click", () => {
+  els.retryCloudBtn.addEventListener("click", () => {
     sound.playUiClick();
-    LocalScoreService.clearLeaderboard();
-    state.personalBest = 0;
-    state.latestEntryId = null;
-    syncProfileUI();
-    renderLeaderboard();
+    ensureAnonymousAuth();
   });
 
   /**
    * ---------------------------------------------------------------------------
-   * 10. Main Animation Loop & Boot
+   * 12. Main Animation Loop & Boot
    * ---------------------------------------------------------------------------
    */
   let lastFrameTime = performance.now();
@@ -1197,6 +1440,7 @@
     syncMuteUI();
     syncProfileUI();
     renderLeaderboard();
+    initFirebaseSync();
 
     if (!state.nickname) {
       showNicknameScreen(false);

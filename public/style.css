@@ -686,16 +686,32 @@ kbd {
   gap: 8px;
 }
 
-.local-tag {
+.status-tag {
   display: inline-block;
-  background: rgba(56, 189, 248, 0.16);
-  border: 1px solid var(--accent-cyan);
-  color: var(--accent-cyan);
   font-size: 0.66rem;
   font-weight: 900;
   letter-spacing: 1.2px;
-  padding: 2px 7px;
+  padding: 2px 8px;
   margin-bottom: 4px;
+  border: 1px solid currentColor;
+}
+
+.status-tag.cloud {
+  background: rgba(74, 222, 128, 0.16);
+  color: var(--accent-green);
+}
+
+.status-tag.offline {
+  background: rgba(251, 113, 133, 0.16);
+  color: var(--accent-red);
+}
+
+.cloud-uid-hint {
+  font-size: 0.68rem;
+  color: var(--text-muted);
+  text-align: center;
+  margin-bottom: 6px;
+  word-break: break-all;
 }
 
 .panel-title {

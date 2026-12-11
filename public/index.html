@@ -193,20 +193,20 @@
         </div>
       </section>
 
-      <!-- Leaderboard Panel (Clearly Labeled LOCAL) -->
-      <aside id="leaderboard-panel" class="leaderboard-panel" aria-label="Local Leaderboard">
+      <!-- Leaderboard Panel (Cloud Firestore Top 10 / Offline Fallback) -->
+      <aside id="leaderboard-panel" class="leaderboard-panel" aria-label="Global Leaderboard">
         <div class="panel-header">
           <div>
-            <div class="local-tag">LOCAL ONLY</div>
-            <h2 class="panel-title">HIGH SCORES</h2>
+            <div id="connection-badge" class="status-tag offline">OFFLINE</div>
+            <h2 class="panel-title">TOP 10 PLAYERS</h2>
           </div>
           <button id="leaderboard-close-btn" class="icon-btn mobile-only" type="button" aria-label="Close leaderboard">
             ✕
           </button>
         </div>
 
-        <p class="panel-note">
-          Stored in this browser via <code>localStorage</code>.
+        <p id="panel-note" class="panel-note">
+          Connecting to Cloud Firestore...
         </p>
 
         <div class="personal-summary">
@@ -225,14 +225,15 @@
         </ol>
 
         <div class="panel-footer">
-          <button id="clear-local-btn" class="arcade-btn danger-outline full-width" type="button">
-            RESET LOCAL SCORES
+          <div id="cloud-uid-hint" class="cloud-uid-hint">UID: CONNECTING...</div>
+          <button id="retry-cloud-btn" class="arcade-btn secondary full-width hidden" type="button">
+            RETRY CLOUD SYNC
           </button>
         </div>
       </aside>
     </main>
   </div>
 
-  <script src="game.js"></script>
+  <script type="module" src="game.js"></script>
 </body>
 </html>
